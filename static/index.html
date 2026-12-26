@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gitcontrol — 함께 쓰는 저장소</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>gitcontrol</h1>
+  <p class="sub">저장소 만들기 · 함께 쓸 사람 초대 · 홈페이지 게시</p>
+  <div id="who" class="who">확인 중…</div>
+</header>
+<div id="dry" class="banner hidden">시험 모드 — 만들기 · 초대 · 게시 · 올리기를 실제로 하지 않고, 할 일만 보여 줘요.</div>
+
+<main>
+  <section class="card" id="create-card">
+    <h2>1. 새 프로젝트</h2>
+    <p class="hint">내 GitHub에 저장소를 만들고, <code id="pdir">…</code> 아래 같은 이름의 폴더로 받아요.</p>
+    <form id="create-form">
+      <label>이름 <input name="name" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,99}" placeholder="my-project"></label>
+      <label>설명 <input name="description" placeholder="(없어도 돼요)"></label>
+      <label class="row"><input type="checkbox" name="private"> 비공개 (비공개는 무료 플랜에서 홈페이지 게시가 안 돼요)</label>
+      <button type="submit">만들고 내려받기</button>
+    </form>
+  </section>
+
+  <section class="card" id="list-card">
+    <h2>2. 내 프로젝트</h2>
+    <input id="filter" placeholder="이름으로 찾기">
+    <ul id="projects" class="projects"></ul>
+  </section>
+
+  <section class="card wide hidden" id="detail">
+    <div class="detail-head">
+      <h2 id="d-title"></h2>
+      <a id="d-link" target="_blank" rel="noopener">GitHub에서 열기 ↗</a>
+    </div>
+    <p id="d-desc" class="hint"></p>
+    <p id="d-local" class="hint"></p>
+
+    <h3>대표 기능 — 함께 쓰는 사람 모두 쓸 수 있어요</h3>
+    <div id="features" class="features"></div>
+
+    <div class="cols">
+      <div>
+        <h3>함께 쓰는 사람</h3>
+        <form id="invite-form" class="inline">
+          <input name="username" placeholder="GitHub 아이디 또는 https://github.com/아이디" required>
+          <select name="permission" title="권한">
+            <option value="push" selected>쓰기 (push)</option>
+            <option value="pull">읽기만 (pull)</option>
+            <option value="triage">이슈 정리 (triage)</option>
+            <option value="maintain">관리 (maintain)</option>
+            <option value="admin">전부 (admin)</option>
+          </select>
+          <button type="submit">초대</button>
+        </form>
+        <ul id="people" class="people"></ul>
+      </div>
+      <div>
+        <h3>홈페이지 게시</h3>
+        <div id="pages"></div>
+        <form id="push-form" class="inline">
+          <input name="message" placeholder="올릴 때 남길 말 (커밋 메시지)">
+          <button type="submit">변경 올리기</button>
+        </form>
+        <h3>새 이슈 (할 일 나누기)</h3>
+        <form id="issue-form">
+          <input name="title" placeholder="제목" required>
+          <textarea name="body" rows="2" placeholder="내용"></textarea>
+          <select name="assignee"><option value="">맡을 사람 (없음)</option></select>
+          <button type="submit">이슈 만들기</button>
+        </form>
+        <div class="two">
+          <div><h4>열린 이슈</h4><ul id="issues" class="mini"></ul></div>
+          <div><h4>열린 PR</h4><ul id="pulls" class="mini"></ul></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>
