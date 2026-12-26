@@ -7,7 +7,10 @@
   1. 내 GitHub에 저장소를 만들고, 내 컴퓨터(프로젝트 폴더 위치)에 같은 이름으로 클론
   2. 프로젝트마다 다른 사람의 GitHub 아이디를 넣어 협업자로 초대 (초대 취소 · 협업자 빼기)
   3. GitHub Pages로 홈페이지에 게시 (공개 저장소 — 무료)
-  4. GitHub API가 안 되면(토큰 없음 · 권한 없음) 로그인된 브라우저의 GitHub 화면을 채워서 연다
+  4. GitHub API가 안 되면(토큰 없음 · 권한 없음) 로그인된 브라우저로 한다 — 둘 중 고른다
+     · GitHub 화면을 값이 채워진 채로 열기 (누르는 건 사람이)
+     · Paseo로 Claude 에이전트를 띄워 브라우저를 대신 조작하기
+       (윈도우 노트북은 ego 브라우저, 리눅스 PC는 Claude in Chrome — higsmake와 같은 방식)
   5. Issues · Pull requests · Actions 같은 대표 기능 버튼
 
 환경변수
@@ -15,6 +18,8 @@
   GITCONTROL_PORT          포트 (기본 8850)
   GITCONTROL_DRY_RUN=1     만들기 · 초대 · 게시 · push를 실제로 하지 않고 무엇을 할지만 돌려준다 (시험용)
   GITHUB_TOKEN             토큰 (없으면 .env → `gh auth token` 순서로 찾는다)
+  AGENT_BROWSER=ego|chrome 브라우저 에이전트가 쓸 브라우저 (기본: 윈도우 ego · 리눅스 chrome)
+  GITCONTROL_MODE          에이전트 모드 (기본 auto — 결제 말고는 묻지 않음, default면 매번 허가)
 
 API (POST는 모두 JSON, 머리글 X-Gitcontrol: 1 필요 — 다른 사이트가 몰래 부르지 못하게)
   GET  /api/status                 로그인 상태 · 프로젝트 폴더 위치
@@ -28,6 +33,8 @@ API (POST는 모두 JSON, 머리글 X-Gitcontrol: 1 필요 — 다른 사이트�
   POST /api/push     {name, message}                 변경 커밋 + push
   POST /api/publish  {name, branch?, path?}          GitHub Pages 켜기
   POST /api/issue    {name, title, body, assignees?} 이슈 만들기
+  POST /api/agent    {action, ...위와 같은 값}        API 대신 브라우저 에이전트에게 맡기기
+  GET  /api/jobs                   브라우저 에이전트 작업 목록
 """
 import base64
 import json
@@ -37,7 +44,10 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import uuid
 import webbrowser
+from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -63,6 +73,17 @@ ORIGIN = re.compile(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?/?$")
 PERMISSIONS = {"pull", "triage", "push", "maintain", "admin"}
 _me_cache = {}
 _lock = threading.Lock()
+
+# 브라우저 에이전트 — 윈도우 노트북은 ego 브라우저, 리눅스 PC는 Claude in Chrome. (higsmake와 같은 규칙)
+AGENT_BROWSER = os.environ.get("AGENT_BROWSER") or ("ego" if WINDOWS else "chrome")
+BROWSER_LABEL = {"ego": "ego 브라우저", "chrome": "Claude in Chrome"}.get(AGENT_BROWSER, AGENT_BROWSER)
+PROVIDER = os.environ.get("GITCONTROL_PROVIDER", "claude")
+MODE = os.environ.get("GITCONTROL_MODE", "auto")
+MODE = "" if MODE == "default" else MODE
+JOBS_FILE = ROOT / "data" / "jobs.json"
+PROMPT_FILE = ROOT / "prompts" / "github_browser.md"
+ROLE = {"pull": "Read", "triage": "Triage", "push": "Write", "maintain": "Maintain", "admin": "Admin"}
+_jobs_lock = threading.Lock()
 
 
 class UserError(Exception):
@@ -156,15 +177,16 @@ def project(name):
     return None, user["login"], name
 
 
-def fallback(url, message):
-    """API가 안 될 때: 로그인된 브라우저에서 GitHub 화면을 채워 열 주소를 돌려준다."""
-    return {"ok": False, "fallback_url": url, "error": message,
-            "hint": "API로는 못 했어요. 버튼을 누르면 로그인된 브라우저의 GitHub 화면이 채워진 채로 열려요."}
+def fallback(url, message, action=None):
+    """API가 안 될 때: GitHub 화면 주소와, 브라우저 에이전트에게 맡길 수 있는 일(action)을 돌려준다."""
+    return {"ok": False, "fallback_url": url, "error": message, "agent_action": action,
+            "agent_browser": BROWSER_LABEL,
+            "hint": "API로는 못 했어요. GitHub 화면을 직접 열거나, 브라우저 에이전트에게 맡길 수 있어요."}
 
 
-def api_or_browser(e, url):
+def api_or_browser(e, url, action=None):
     if e.status in (0, 401, 403):
-        return fallback(url, e.message)
+        return fallback(url, e.message, action)
     raise UserError(e.message, 400 if e.status in (404, 422) else 502)
 
 
@@ -187,6 +209,8 @@ def status():
         "dry_run": DRY_RUN,
         "git": bool(shutil.which("git")),
         "gh_cli": bool(shutil.which("gh")),
+        "agent_browser": BROWSER_LABEL,
+        "paseo": bool(paseo_cmd(quiet=True)),
     }
 
 
@@ -276,10 +300,10 @@ def create(body):
     try:
         user, _ = me()
         if not user:
-            return fallback(new_url, "GitHub 토큰이 없어요.")
+            return fallback(new_url, "GitHub 토큰이 없어요.", "create")
         made = gh.create_repo(name, description, private, auto_init=True)
     except GitHubError as e:
-        return api_or_browser(e, new_url)
+        return api_or_browser(e, new_url, "create")
     result = clone_into(made["owner"]["login"], made["name"], dest)
     return {"ok": True, "html_url": made["html_url"], "path": result.get("path"), "name": made["name"]}
 
@@ -314,7 +338,7 @@ def invite(body):
             raise UserError(f"GitHub에 {username} 이라는 사람이 없어요.", 404)
         result = gh.invite(owner, repo, username, permission)
     except GitHubError as e:
-        return api_or_browser(e, access_url)
+        return api_or_browser(e, access_url, "invite")
     if not result:
         return {"ok": True, "message": f"{username} 은(는) 이미 협업자예요."}
     return {"ok": True, "message": f"{username} 에게 초대를 보냈어요. 받은 사람이 수락하면 함께 쓸 수 있어요.",
@@ -377,7 +401,7 @@ def publish(body):
         info = gh.repo(owner, repo)
         user, _ = me()
     except GitHubError as e:
-        return api_or_browser(e, pages_url)
+        return api_or_browser(e, pages_url, "publish")
     branch = (body.get("branch") or info.get("default_branch") or "main").strip()
     path = body.get("path") or "/"
     if path not in ("/", "/docs"):
@@ -397,7 +421,7 @@ def publish(body):
     try:
         p = gh.enable_pages(owner, repo, branch, path)
     except GitHubError as e:
-        return api_or_browser(e, pages_url)
+        return api_or_browser(e, pages_url, "publish")
     note = ""
     if folder and not any((folder / ("docs" if path == "/docs" else "") / f).exists()
                           for f in ("index.html", "index.md", "README.md")):
@@ -418,12 +442,169 @@ def issue(body):
     try:
         made = gh.create_issue(owner, repo, title, body.get("body") or "", assignees)
     except GitHubError as e:
-        return api_or_browser(e, new_url)
+        return api_or_browser(e, new_url, "issue")
     return {"ok": True, "url": made["html_url"], "message": f"이슈 #{made['number']} 을(를) 만들었어요."}
 
 
+# ---------- 브라우저 에이전트 (API가 안 될 때) ----------
+def paseo_cmd(quiet=False):
+    """윈도우에서는 paseo.cmd 대신 node로 직접 실행 (한글 인자 깨짐 방지) — higsmake와 같다."""
+    if WINDOWS:
+        js = Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "@getpaseo" / "cli" / "bin" / "paseo"
+        node = shutil.which("node")
+        if js.is_file() and node:
+            return [node, "--disable-warning=DEP0040", str(js)]
+    exe = shutil.which("paseo")
+    if exe:
+        return [exe]
+    if quiet:
+        return None
+    raise UserError("paseo CLI를 찾지 못했어요 (npm install -g @getpaseo/cli).", 503)
+
+
+def run_paseo(args, timeout=60):
+    r = subprocess.run(paseo_cmd() + args, capture_output=True, timeout=timeout,
+                       encoding="utf-8", errors="replace", cwd=str(ROOT))
+    if r.returncode != 0:
+        raise UserError("Paseo 실행 실패: " + (r.stderr or r.stdout).strip()[:600], 502)
+    return r.stdout
+
+
+def read_jobs():
+    try:
+        return json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def write_jobs(jobs):
+    JOBS_FILE.parent.mkdir(exist_ok=True)
+    tmp = JOBS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(jobs, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(JOBS_FILE)
+
+
+def pick_browser(text):
+    """지시서의 <!--ego-->…<!--/ego--> · <!--chrome-->…<!--/chrome--> 중 이 PC 쪽만 남긴다."""
+    drop = "chrome" if AGENT_BROWSER == "ego" else "ego"
+    text = re.sub(rf"<!--{drop}-->\n.*?<!--/{drop}-->\n", "", text, flags=re.S)
+    return re.sub(rf"<!--/?{AGENT_BROWSER}-->\n", "", text)
+
+
+def browser_task(action, body, login):
+    """(할 일, 시작 주소, 사용자 입력, 끝난 뒤 할 일, 제목). 이름 · 아이디는 검사한 값만 넣는다."""
+    who = login or "브라우저에 로그인된 계정"
+    if action == "create":
+        name = check_name(body.get("name"))
+        private = bool(body.get("private"))
+        dest = PROJECTS_DIR / name
+        if dest.exists():
+            raise UserError(f"{dest} 폴더가 이미 있어요.", 409)
+        desc = (body.get("description") or "").strip()[:350]
+        task = (f"- {who} 계정에 새 저장소를 만든다. 이름 `{name}` · **{'Private' if private else 'Public'}** · "
+                f"「Add a README file」 켜기 · 설명(Description)은 아래 사용자 입력 그대로(비어 있으면 비움).\n"
+                f"- 「Create repository」를 누른다. 이름이 이미 있다고 나오면 만들지 말고 failed로 끝낸다.")
+        url = (f"https://github.com/new?name={quote(name)}&description={quote(desc)}"
+               f"&visibility={'private' if private else 'public'}")
+        after = (f"   그다음 이 PC에 내려받는다: `git clone https://github.com/<주인>/{name}.git \"{dest}\"` "
+                 f"(<주인>은 만든 저장소 주소에서 읽는다). 클론이 안 되면 note에 남긴다.")
+        return task, url, desc, after, f"저장소 만들기 {name}"
+    if action == "invite":
+        _, owner, repo = project(body.get("name"))
+        username = check_user(body.get("username"))
+        permission = body.get("permission") or "push"
+        if permission not in ROLE:
+            raise UserError("권한은 pull · triage · push · maintain · admin 중 하나예요.")
+        task = (f"- `{owner}/{repo}` 의 Settings → Collaborators(Access)에서 「Add people」로 `{username}` 을 찾아 "
+                f"역할 **{ROLE[permission]}** 로 초대한다. 검색 결과의 아이디가 정확히 `{username}` 인지 확인하고, 다르면 초대하지 않는다.")
+        return task, f"https://github.com/{owner}/{repo}/settings/access", "", "", f"초대 {username} → {repo}"
+    if action == "publish":
+        _, owner, repo = project(body.get("name"))
+        path = body.get("path") or "/"
+        if path not in ("/", "/docs"):
+            raise UserError("게시할 폴더는 / 또는 /docs 만 돼요.")
+        branch = (body.get("branch") or "main").strip()
+        if not REPO_NAME.match(branch):
+            raise UserError("브랜치 이름이 이상해요.")
+        task = (f"- `{owner}/{repo}` 의 Settings → Pages에서 Source를 「Deploy from a branch」, 브랜치 `{branch}`, "
+                f"폴더 `{'/(root)' if path == '/' else '/docs'}` 로 두고 Save.\n"
+                f"- 비공개 저장소라 유료 플랜(Upgrade)을 요구하면 **누르지 말고** 결제 규칙대로 멈춘다.\n"
+                f"- 저장 뒤 화면에 나오는 사이트 주소(https://….github.io/…)를 결과 주소로 남긴다.")
+        return task, f"https://github.com/{owner}/{repo}/settings/pages", "", "", f"게시 {repo}"
+    if action == "issue":
+        _, owner, repo = project(body.get("name"))
+        title = (body.get("title") or "").strip()[:250]
+        if not title:
+            raise UserError("이슈 제목을 써 주세요.")
+        assignees = [check_user(a) for a in (body.get("assignees") or []) if a]
+        text = f"제목: {title}\n\n내용:\n{(body.get('body') or '')[:5000]}"
+        task = (f"- `{owner}/{repo}` 에 새 이슈를 만든다. 제목 · 내용은 아래 사용자 입력 그대로."
+                + (f" 맡을 사람(Assignees): `{'`, `'.join(assignees)}`." if assignees else "")
+                + "\n- 「Submit new issue」를 누르고, 만들어진 이슈 주소를 결과 주소로 남긴다.")
+        return task, f"https://github.com/{owner}/{repo}/issues/new", text, "", f"이슈 {repo}"
+    raise UserError("브라우저 에이전트에게 맡길 수 없는 일이에요.")
+
+
+FENCE = "`" * 3
+
+
+def agent(body):
+    action = body.get("action")
+    try:
+        user, _ = me()
+    except GitHubError:
+        user = None
+    login = (user or {}).get("login")
+    task, url, user_text, after, title = browser_task(action, body, login)
+    job_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+    reason = (body.get("reason") or "토큰 없음 또는 권한 없음").replace("\n", " ")[:200]
+    prompt = pick_browser(PROMPT_FILE.read_text(encoding="utf-8"))
+    values = {"JOB_ID": job_id, "LOGIN": login or "(모름 — 브라우저에 로그인된 계정)", "REASON": reason,
+              "TASK": task, "URL": url, "USER_TEXT": (user_text or "(없음)").replace(FENCE, "'" * 3),
+              "AFTER": after, "BROWSER": BROWSER_LABEL}
+    prompt = re.sub(r"\{\{(\w+)\}\}", lambda m: values.get(m.group(1), m.group(0)), prompt)
+    job = {"id": job_id, "action": action, "title": title, "browser": BROWSER_LABEL, "status": "queued",
+           "created": datetime.now().isoformat(timespec="seconds"), "start_url": url}
+    if DRY_RUN:
+        return {"ok": True, "dry_run": True, "would": f"{BROWSER_LABEL} 에이전트에게: {title}", "prompt": prompt}
+    with _jobs_lock:
+        out = run_paseo(["run", "--no-wait", "--json", "--provider", PROVIDER, *(["--mode", MODE] if MODE else []),
+                         "--title", f"gitcontrol · {title}", "--label", "app=gitcontrol", "--label", f"job={job_id}",
+                         "--cwd", str(ROOT), prompt], timeout=90)
+        info = json.loads(out[out.find("{"):]) if "{" in out else {}
+        job["agent_id"] = info.get("agentId") or info.get("id") or ""
+        jobs = read_jobs()
+        jobs.append(job)
+        write_jobs(jobs[-100:])
+    return {"ok": True, "message": f"{BROWSER_LABEL} 에이전트에게 맡겼어요 — 「브라우저 작업」에서 진행을 볼 수 있어요.",
+            "job": job}
+
+
+_agent_cache = {"t": 0.0, "data": {}}
+
+
+def jobs_view():
+    if time.time() - _agent_cache["t"] > 5 and paseo_cmd(quiet=True):
+        data = {}
+        try:
+            for a in json.loads(run_paseo(["ls", "-a", "--json", "--label", "app=gitcontrol"], timeout=20) or "[]"):
+                data[a.get("id")] = a.get("status")
+                data[a.get("shortId", "")] = a.get("status")
+        except (UserError, ValueError, subprocess.SubprocessError):
+            pass
+        _agent_cache.update(t=time.time(), data=data)
+    jobs = read_jobs()
+    for j in jobs:
+        st = _agent_cache["data"].get(j.get("agent_id"))
+        j["agent_status"] = st or "unknown"
+        if j["status"] in ("queued", "running") and st and st not in ("running", "initializing"):
+            j["stale"] = True  # 에이전트는 끝났는데 결과를 안 남김
+    return {"ok": True, "browser": BROWSER_LABEL, "jobs": sorted(jobs, key=lambda j: j["created"], reverse=True)[:20]}
+
+
 POSTS = {"/api/create": create, "/api/clone": clone, "/api/invite": invite, "/api/uninvite": uninvite,
-         "/api/remove": remove, "/api/push": push, "/api/publish": publish, "/api/issue": issue}
+         "/api/remove": remove, "/api/push": push, "/api/publish": publish, "/api/issue": issue,
+         "/api/agent": agent}
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -460,6 +641,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.run(status)
         if url.path == "/api/projects":
             return self.run(projects)
+        if url.path == "/api/jobs":
+            return self.run(jobs_view)
         if url.path == "/api/project":
             return self.run(project_detail, q.get("name"))
         if url.path.startswith("/api/"):

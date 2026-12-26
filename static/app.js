@@ -2,6 +2,7 @@
 const $ = (s) => document.querySelector(s);
 let current = null;   // 지금 연 프로젝트 이름
 let allProjects = [];
+let lastBody = null;  // 마지막 POST 값 — 브라우저 에이전트에게 같은 일을 맡길 때 쓴다
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -13,6 +14,7 @@ async function api(path, body) {
     headers: { "Content-Type": "application/json", "X-Gitcontrol": "1" },
     body: JSON.stringify(body),
   };
+  if (body !== undefined && path !== "/api/agent") lastBody = body;
   const r = await fetch(path, opt);
   let data;
   try { data = await r.json(); } catch { data = { ok: false, error: `응답을 읽지 못했어요 (${r.status})` }; }
@@ -36,8 +38,13 @@ function show(res) {
     return true;
   }
   if (res.fallback_url) {
-    toast(`${esc(res.error)}<br>${esc(res.hint)}<br><button id="fb">GitHub 화면 열기</button>`, true, true);
+    const agentBtn = res.agent_action ? ` <button id="fb-agent">${esc(res.agent_browser)} 에이전트에게 맡기기</button>` : "";
+    toast(`${esc(res.error)}<br>${esc(res.hint)}<br><button id="fb">GitHub 화면 열기</button>${agentBtn}`, true, true);
     $("#fb").onclick = () => { window.open(res.fallback_url, "_blank", "noopener"); $("#toast").classList.add("hidden"); };
+    if (res.agent_action) {
+      const body = { ...lastBody, action: res.agent_action, reason: res.error };
+      $("#fb-agent").onclick = async () => { $("#fb-agent").disabled = true; if (show(await api("/api/agent", body))) loadJobs(); };
+    }
     return false;
   }
   if (!res.ok) {
@@ -63,6 +70,7 @@ async function loadStatus() {
   const s = await api("/api/status");
   $("#pdir").textContent = s.projects_dir || "?";
   $("#dry").classList.toggle("hidden", !s.dry_run);
+  $("#agent-note").textContent = s.paseo ? `API가 안 되면 ${s.agent_browser} 에이전트에게 맡길 수 있어요.` : "Paseo가 없어 브라우저 에이전트는 못 써요 — GitHub 화면 열기만 돼요.";
   if (s.login) {
     $("#who").innerHTML = `${s.avatar ? `<img src="${esc(s.avatar)}" alt="">` : ""}<span>${esc(s.login)}</span>
       <small style="color:#8c959f">${esc(s.token_source)}${s.plan ? " · " + esc(s.plan) : ""}</small>`;
@@ -230,7 +238,22 @@ $("#issue-form").addEventListener("submit", (e) => {
   });
 });
 
+// ---------- 브라우저 작업 (API 대신 에이전트) ----------
+const JOB_STATE = { queued: "기다림", running: "하는 중", done: "끝남", failed: "안 됨" };
+async function loadJobs() {
+  const res = await api("/api/jobs");
+  const jobs = res.jobs || [];
+  $("#jobs-card").classList.toggle("hidden", !jobs.length);
+  $("#jobs").innerHTML = jobs.map((j) => `
+    <li><b>${esc(JOB_STATE[j.status] || j.status)}${j.stale ? " (에이전트 멈춤)" : ""}</b> ${esc(j.title)}
+      <span class="hint">${esc(j.browser)} · ${esc(j.created.replace("T", " "))}</span>
+      ${j.url ? `<a href="${esc(j.url)}" target="_blank" rel="noopener">결과 ↗</a>` : ""}
+      ${(j.log || []).length ? `<div class="hint">${esc(j.log[j.log.length - 1])}</div>` : ""}</li>`).join("");
+  if (jobs.some((j) => j.status === "queued" || j.status === "running")) setTimeout(loadJobs, 8000);
+}
+
 function refresh() { loadProjects(); if (current) openProject(current); }
 
 loadStatus();
 loadProjects();
+loadJobs();
